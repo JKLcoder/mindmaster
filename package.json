@@ -1,0 +1,49 @@
+{
+  "name": "mind-master",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A lightweight desktop mind map client",
+  "main": "main.js",
+  "scripts": {
+    "start": "node launch.js",
+    "dev": "node launch.js --dev",
+    "dist": "electron-builder --win --dir"
+  },
+  "build": {
+    "appId": "com.mindmaster.desktop",
+    "productName": "MindMaster",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer.js",
+      "format-markdown.js",
+      "index.html",
+      "styles.css",
+      "package.json",
+      "node_modules/chokidar/**/*",
+      "node_modules/readdirp/**/*",
+      "node_modules/anymatch/**/*",
+      "node_modules/normalize-path/**/*",
+      "node_modules/picomatch/**/*",
+      "node_modules/braces/**/*",
+      "node_modules/fill-range/**/*",
+      "node_modules/to-regex-range/**/*",
+      "node_modules/is-number/**/*",
+      "node_modules/binary-extensions/**/*",
+      "node_modules/glob-parent/**/*"
+    ],
+    "win": {
+      "target": "dir"
+    }
+  },
+  "devDependencies": {
+    "electron": "^37.10.3",
+    "electron-builder": "^24.13.3"
+  },
+  "dependencies": {
+    "chokidar": "^6.0.0"
+  }
+}

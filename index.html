@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self';" />
+  <title>MindMaster - 思维导图</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="toolbar" id="toolbar">
+      <button class="tool-button" data-command="exportSvg" title="导出 SVG (Ctrl+E)">导出 SVG</button>
+      <button class="tool-button" data-command="copyAiPrompt" title="复制 AI 协作提示词（含当前文件路径与格式说明）">复制 AI 提示词</button>
+
+      <div class="toolbar-divider"></div>
+
+      <button class="tool-button" data-command="undo" title="撤销 (Ctrl+Z)">撤销</button>
+      <button class="tool-button" data-command="redo" title="重做 (Ctrl+Y)">重做</button>
+
+      <div class="toolbar-divider"></div>
+
+      <button class="tool-button" data-command="addSibling" title="添加同级节点 (Enter)">+ 同级</button>
+      <button class="tool-button" data-command="layout" title="重新排列">自动布局</button>
+      <button class="tool-button" data-command="fit" title="适应窗口">适应窗口</button>
+      <button class="tool-button compact" data-command="zoomOut" title="缩小">−</button>
+      <button class="tool-button compact" data-command="zoomIn" title="放大">+</button>
+
+      <div class="toolbar-divider"></div>
+
+      <label class="compact-field" title="展开方向">
+        <span>布局</span>
+        <select id="layoutModeSelect">
+          <option value="bidirectional">双向</option>
+          <option value="single">单向</option>
+        </select>
+      </label>
+
+      <label class="compact-field" title="连线样式">
+        <span>连线</span>
+        <select id="linkStyleSelect">
+          <option value="curved">曲线</option>
+          <option value="orthogonal">折线</option>
+        </select>
+      </label>
+
+      <div class="toolbar-divider"></div>
+
+      <div class="palette" aria-label="节点配色">
+        <button class="swatch" data-color="white" style="background:#ffffff" title="白色"></button>
+        <button class="swatch" data-color="yellow" style="background:#fff3a8" title="黄色"></button>
+        <button class="swatch" data-color="blue" style="background:#dff4ff" title="蓝色"></button>
+        <button class="swatch" data-color="green" style="background:#e2f7e9" title="绿色"></button>
+        <button class="swatch" data-color="pink" style="background:#ffe5ef" title="粉色"></button>
+      </div>
+
+      <div class="toolbar-spacer"></div>
+
+      <div class="search-box">
+        <span class="search-icon">⌕</span>
+        <input id="searchInput" type="text" placeholder="搜索节点" autocomplete="off" />
+      </div>
+
+      <button class="icon-button" data-command="toggleSidebar" title="隐藏 / 显示左侧面板">☰</button>
+      <button class="icon-button" data-command="help" title="快捷键说明">?</button>
+
+      <div class="window-controls" aria-label="窗口控制">
+        <button class="window-control" data-command="windowMinimize" title="最小化" aria-label="最小化">−</button>
+        <button class="window-control" data-command="windowMaximize" title="最大化 / 还原" aria-label="最大化或还原">□</button>
+        <button class="window-control close" data-command="windowClose" title="关闭" aria-label="关闭">×</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-actions">
+          <input id="fileSearchInput" class="file-search" type="text" placeholder="搜索文件…" autocomplete="off" />
+          <div class="sidebar-actions-row">
+            <button class="side-button" data-command="newVaultFile" title="新建 Markdown 文件">新建文件</button>
+            <button class="side-button" data-command="newVaultFolder" title="新建文件夹">新建文件夹</button>
+            <button class="icon-button small" data-command="refreshTree" title="刷新文件树">⟳</button>
+          </div>
+        </div>
+        <div class="file-tree" id="fileTree"></div>
+        <div class="sidebar-footer">
+          <button class="vault-switcher" data-command="toggleVaultMenu" title="仓库管理">
+            <span id="vaultPath" class="vault-switcher-name">未选择</span>
+            <span class="vault-switcher-caret">⌄</span>
+          </button>
+          <div id="vault-menu" class="vault-menu hidden">
+            <button type="button" data-command="pickVault">选择仓库…</button>
+            <button type="button" data-command="importCurrent">导入当前导图</button>
+            <button type="button" data-command="refreshTree">刷新文件树</button>
+            <button type="button" data-command="manageHiddenDirs">管理隐藏目录…</button>
+          </div>
+        </div>
+      </aside>
+
+      <main class="stage" id="stage">
+      <svg id="map" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <pattern id="grid-pattern" width="24" height="24" patternUnits="userSpaceOnUse">
+            <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#e7ecf2" stroke-width="1" />
+          </pattern>
+        </defs>
+        <g id="viewport">
+          <rect id="grid-rect" x="-20000" y="-20000" width="40000" height="40000" fill="url(#grid-pattern)" />
+          <g id="links-layer"></g>
+          <g id="nodes-layer"></g>
+        </g>
+      </svg>
+
+      <div id="editor-layer" class="editor-layer"></div>
+      <div id="node-context-menu" class="context-menu hidden">
+        <button type="button" data-command="edit">重命名 <span>F2</span></button>
+        <button type="button" data-command="nodeInfo">链接与备注…</button>
+        <button type="button" data-command="addChild">添加子节点 <span>Tab</span></button>
+        <button type="button" data-command="addSibling">添加同级节点 <span>Enter</span></button>
+        <button type="button" data-command="openNodeLink">打开节点链接</button>
+        <div class="context-menu-sep"></div>
+        <button type="button" data-command="delete" class="danger">删除节点 <span>Delete</span></button>
+      </div>
+      <div id="node-tooltip" class="node-tooltip hidden">
+        <button class="tooltip-pin" data-command="pinNodeTooltip" title="钉住备注" aria-label="钉住备注">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z"/></svg>
+        </button>
+        <div id="node-tooltip-text" class="node-tooltip-text"></div>
+      </div>
+      <div id="toast" class="toast"></div>
+
+      <section id="help-panel" class="help-panel hidden">
+        <div class="help-header">
+          <strong>快捷键与操作</strong>
+          <button class="icon-button small" data-command="closeHelp" title="关闭">×</button>
+        </div>
+        <ul>
+          <li><kbd>空格</kbd> + 拖动 / 中键拖动：平移画布</li>
+          <li><kbd>滚轮</kbd>：缩放画布</li>
+          <li><kbd>Tab</kbd>：为选中节点添加子节点</li>
+          <li><kbd>Enter</kbd>：添加同级节点</li>
+          <li><kbd>F2</kbd> 或双击无链接节点：重命名；双击带链接节点：预览 Markdown</li>
+          <li><kbd>Delete</kbd>：删除节点及子树</li>
+          <li><kbd>方向键</kbd>：移动节点（按住 Shift 加速）</li>
+          <li><kbd>Ctrl/⌘ + Z</kbd>：撤销，<kbd>Ctrl/⌘ + Y</kbd>：重做</li>
+          <li><kbd>Ctrl/⌘ + S</kbd>：保存，<kbd>Ctrl/⌘ + E</kbd>：导出 SVG</li>
+          <li>「复制 AI 提示词」：把格式说明与当前文件路径复制给 AI，便于协作编辑 md</li>
+          <li>工具栏可切换「双向 / 单向」展开与「曲线 / 折线」连线</li>
+          <li>节点右侧圆点：折叠 / 展开子节点</li>
+          <li>节点右键菜单：重命名、链接与备注、增删节点、打开链接</li>
+          <li>链接到 .md 文件：双击进入预览，点「编辑」切换，Esc 返回导图</li>
+          <li>文件树：右键 md 可绑定文档目录；右键目录可隐藏，仓库菜单中可恢复</li>
+          <li>文件树：拖拽可移动文件 / 文件夹，搜索框按名称过滤</li>
+        </ul>
+      </section>
+
+      <section id="node-panel" class="node-panel hidden">
+        <div class="help-header">
+          <strong id="node-panel-title">节点属性</strong>
+          <button class="icon-button small" data-command="closeNodePanel" title="关闭">×</button>
+        </div>
+        <label class="field-label" for="nodeLinkInput">链接（网址或目录内文档）</label>
+        <div class="node-link-row">
+          <input id="nodeLinkInput" type="text" placeholder="https://… 或 目录内文档的相对路径" autocomplete="off" />
+          <button class="side-button" data-command="pickNodeLink" title="从绑定目录选择文档">选择</button>
+        </div>
+        <div class="node-link-actions">
+          <button class="side-button" data-command="createNodeDoc" title="在绑定目录新建同名文档并链接">新建同名文档</button>
+          <button class="side-button primary" data-command="openNodeLink">打开链接</button>
+          <button class="side-button" data-command="clearNodeLink">清除</button>
+        </div>
+        <label class="field-label" for="nodeNoteInput">备注</label>
+        <textarea id="nodeNoteInput" rows="5" placeholder="支持多行文本，会自动保存到导图中"></textarea>
+        <p class="panel-hint">修改后自动保存；鼠标悬停节点可查看备注，节点下方的链条图标可打开链接。</p>
+      </section>
+
+      <section id="md-viewer" class="md-viewer hidden">
+        <div class="md-toolbar">
+          <button class="tool-button" data-command="closeMdViewer" title="返回思维导图 (Esc)">← 返回导图</button>
+          <span class="md-title" id="mdTitle">Markdown</span>
+          <span class="md-save-state" id="mdSaveState">已保存</span>
+          <div class="toolbar-spacer"></div>
+          <button class="tool-button" data-command="toggleMdMode" title="切换编辑/预览">预览</button>
+          <button class="tool-button primary" data-command="saveMdFile" title="保存 (Ctrl+S)">保存</button>
+          <button class="tool-button" data-command="openMdExternal" title="在系统编辑器中打开">外部编辑</button>
+        </div>
+        <div class="md-body">
+          <textarea id="mdEditor" class="md-editor" spellcheck="false" placeholder="Markdown 内容"></textarea>
+          <div id="mdPreview" class="md-preview hidden"></div>
+        </div>
+      </section>
+
+      <section id="welcome" class="welcome hidden">
+        <h2>选择你的仓库</h2>
+        <p>指定一个本地目录作为根目录，导图会以 Markdown 文件保存在子目录中。</p>
+        <div class="welcome-actions">
+          <button class="tool-button primary" data-command="pickVault">选择仓库目录</button>
+          <button class="tool-button" data-command="continueLocal">继续临时文档</button>
+          <button class="tool-button" data-command="importCurrent">导入当前导图</button>
+        </div>
+      </section>
+      </main>
+    </div>
+
+    <footer class="status-bar">
+      <span class="status-hints">空格/中键拖动 平移 · 滚轮 缩放 · Tab 子节点 · Enter 同级 · F2 节点内编辑 · Delete 删除</span>
+      <span id="sync-state" class="sync-state"></span>
+      <span id="status-mode" class="status-mode">自动排列</span>
+    </footer>
+  </div>
+
+  <input type="file" id="file-input" accept=".json,application/json" hidden />
+
+  <div id="tree-context-menu" class="context-menu tree-context-menu hidden">
+    <button type="button" data-tree-command="bindDocDir">绑定文档目录…</button>
+    <button type="button" data-tree-command="clearDocDir" class="hidden">清除文档目录绑定</button>
+    <button type="button" data-tree-command="hideDir" class="hidden">隐藏此目录</button>
+    <div class="context-menu-sep"></div>
+    <button type="button" data-tree-command="rename">重命名</button>
+    <button type="button" data-tree-command="delete" class="danger">移到回收站</button>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-box" role="dialog" aria-modal="true">
+      <div id="modal-title" class="modal-title"></div>
+      <div id="modal-message" class="modal-message hidden"></div>
+      <input id="modal-input" class="modal-input hidden" type="text" autocomplete="off" spellcheck="false" />
+      <select id="modal-select" class="modal-input hidden" size="8"></select>
+      <div class="modal-actions">
+        <button id="modal-cancel" class="tool-button">取消</button>
+        <button id="modal-ok" class="tool-button primary">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="format-markdown.js"></script>
+  <script src="renderer.js"></script>
+</body>
+</html>
