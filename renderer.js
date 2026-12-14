@@ -101,9 +101,11 @@ let vault = {
   fileQuery: '',
   expanded: new Set(),
   hiddenDirs: [],
+  imageDir: '',
   syncState: 'synced',
   externalChanged: new Set(),
-  localDirty: false
+  localDirty: false,
+  lastSavedContent: null
 };
 
 function createNode(id, text, parentId, color = 'white') {
@@ -695,6 +697,14 @@ function render() {
   refreshNodeTooltip();
   updateStatus();
   saveAutosaveDebounced();
+  // 所有改图路径（含行内编辑、拖拽、撤销）统一在这里按实际落盘内容判定脏状态，
+  // 避免某条路径漏设 localDirty 导致自动保存被跳过；纯坐标变化不算未保存内容。
+  if (vault.currentFile && vault.lastSavedContent !== null) {
+    const current = isJsonFile(vault.currentFile)
+      ? JSON.stringify(doc, null, 2)
+      : window.MindFormat.serialize(doc);
+    vault.localDirty = current !== vault.lastSavedContent;
+  }
   queueFileSave();
 }
 
@@ -949,8 +959,141 @@ function escapeHtml(text) {
     .replace(/"/g, '&quot;');
 }
 
+// 把绝对路径转成可加载的 file URL，逐段编码以兼容中文与空格
+function toFileUrl(pathLike) {
+  const parts = String(pathLike || '').replace(/\\/g, '/').split('/');
+  const out = [];
+  parts.forEach((part) => {
+    if (!part || part === '.') return;
+    if (part === '..') { out.pop(); return; }
+    out.push(part);
+  });
+  if (!out.length) return '';
+  const encoded = out
+    .map((segment, index) => (index === 0 && /^[a-z]:$/i.test(segment) ? segment : encodeURIComponent(segment)))
+    .join('/');
+  return `file:///${encoded}`;
+}
+
+// 把 md 里的图片路径解析成可加载的本地 file URL；网络图与 data URI 原样保留
+function resolveMdImageSrc(src) {
+  // renderInlineMarkdown 先做了 escapeHtml，src 可能含 &amp; 等实体，需还原成真实字符
+  // （如图片目录名含 & 时，转义成 &amp; 会被当成目录名编码进 URL 导致加载失败）
+  const raw = unescapeInlineText(String(src || '').trim());
+  if (!raw || /^(https?:|data:|file:)/i.test(raw)) return raw;
+
+  if (!mdState || !mdState.filePath) return raw;
+  const base = parentDir(mdState.filePath);
+  const combined = /^[a-z]:/i.test(raw) || raw.startsWith('/') ? raw : `${base}/${raw.replace(/^\.\//, '')}`;
+  return toFileUrl(combined) || raw;
+}
+
+// Obsidian 的 ![[...]] 图片：优先在「附件文件夹」（相对仓库根的图片目录）里按文件名查找，
+// 找不到再退回全仓库按文件名/相对路径查找。索引基于 vault.tree，缓存到 tree 或图片目录变化为止。
+const WIKI_IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i;
+let wikiImageCache = { tree: null, imageDir: null, byName: null, byRel: null, attachName: null, attachRel: null };
+
+// renderInlineMarkdown 先做了 escapeHtml，这里把常见实体还原，避免文件名含 & < > " 时匹配失败
+function unescapeInlineText(text) {
+  return String(text)
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function buildWikiImageIndex() {
+  const imageDir = String(vault.imageDir || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
+  if (wikiImageCache.tree === vault.tree && wikiImageCache.imageDir === imageDir && wikiImageCache.byName) {
+    return wikiImageCache;
+  }
+  const byName = new Map();   // 全库：文件名(小写) -> 绝对路径
+  const byRel = new Map();    // 全库：仓库相对路径(小写) -> 绝对路径
+  const attachName = new Map(); // 附件目录内：文件名(小写) -> 绝对路径
+  const attachRel = new Map();  // 附件目录内：仓库相对路径 / 相对附件目录路径(小写) -> 绝对路径
+  const root = String(vault.path || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const attachPrefix = imageDir && root ? `${root}/${imageDir.toLowerCase()}` : '';
+  const walk = (items) => {
+    (items || []).forEach((item) => {
+      if (item.type === 'dir') {
+        walk(item.children || []);
+      } else if (item.type === 'file' && WIKI_IMAGE_EXT.test(item.name)) {
+        const abs = String(item.path || '').replace(/\\/g, '/');
+        const lowerAbs = abs.toLowerCase();
+        const name = item.name.toLowerCase();
+        if (!byName.has(name)) byName.set(name, abs);
+        let relRoot = '';
+        if (root && lowerAbs.startsWith(`${root}/`)) {
+          relRoot = abs.slice(root.length + 1).toLowerCase();
+          if (!byRel.has(relRoot)) byRel.set(relRoot, abs);
+        }
+        if (attachPrefix && lowerAbs.startsWith(`${attachPrefix}/`)) {
+          if (!attachName.has(name)) attachName.set(name, abs);
+          if (relRoot && !attachRel.has(relRoot)) attachRel.set(relRoot, abs);
+          const relAttach = lowerAbs.slice(attachPrefix.length + 1);
+          if (!attachRel.has(relAttach)) attachRel.set(relAttach, abs);
+        }
+      }
+    });
+  };
+  walk(vault.tree || []);
+  wikiImageCache = { tree: vault.tree, imageDir, byName, byRel, attachName, attachRel };
+  return wikiImageCache;
+}
+
+// 解析 ![[target|alias]]：target 可为文件名或仓库相对路径；alias 可为尺寸或替代文本。
+function resolveWikiImage(target) {
+  const raw = unescapeInlineText(String(target || '').trim());
+  if (!raw) return null;
+  const pipe = raw.indexOf('|');
+  const linkPart = (pipe >= 0 ? raw.slice(0, pipe) : raw).trim();
+  const alias = pipe >= 0 ? raw.slice(pipe + 1).trim() : '';
+  const clean = linkPart.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!clean) return null;
+  const index = buildWikiImageIndex();
+  const norm = clean.toLowerCase();
+  const base = norm.split('/').pop();
+  const noExt = norm.replace(/\.[^.]+$/, '');
+  const baseNoExt = base.replace(/\.[^.]+$/, '');
+  // 1) 附件目录优先（Obsidian 语义）
+  let abs = index.attachRel.get(norm) || index.attachName.get(base) || null;
+  if (!abs) {
+    for (const [name, path] of index.attachName) {
+      if (name.replace(/\.[^.]+$/, '') === baseNoExt) { abs = path; break; }
+    }
+  }
+  // 2) 全库兜底
+  if (!abs) abs = index.byRel.get(norm) || index.byName.get(base) || null;
+  if (!abs) {
+    for (const [name, path] of index.byName) {
+      if (name.replace(/\.[^.]+$/, '') === baseNoExt) { abs = path; break; }
+    }
+  }
+  if (!abs) return null;
+  return { src: toFileUrl(abs), alias };
+}
+
 function renderInlineMarkdown(text) {
   let html = escapeHtml(text);
+  // Obsidian 嵌入图片 ![[file.png]] / ![[folder/file.png|300]]，先于标准图片与链接处理。
+  html = html.replace(/!\[\[([^\]]+)\]\]/g, (match, inner) => {
+    const resolved = resolveWikiImage(inner);
+    if (!resolved) return match; // 仓库内找不到时保留原始文本，不破坏内容
+    const alias = resolved.alias; // inner 已经过 escapeHtml，此处 alias 是安全的文本
+    const size = /^(\d+)(?:x(\d+))?$/i.exec(alias);
+    let attrs = '';
+    let alt = alias;
+    if (size) {
+      if (size[1]) attrs += ` width="${size[1]}"`;
+      if (size[2]) attrs += ` height="${size[2]}"`;
+      alt = String(inner).split('|')[0].replace(/\\/g, '/').split('/').pop();
+    }
+    return `<img src="${resolved.src}" alt="${alt}" loading="lazy"${attrs} />`;
+  });
+  // 图片要先于普通链接处理，否则 ![alt](src) 会被当成链接误渲染
+  html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (match, alt, src) => {
+    return `<img src="${resolveMdImageSrc(src)}" alt="${alt}" loading="lazy" />`;
+  });
   html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
   html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   html = html.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
@@ -1055,6 +1198,59 @@ function renderMarkdown(source) {
   flushList();
   if (inCode && codeLines.length) out.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
   return out.join('\n');
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : '');
+    };
+    reader.onerror = () => reject(new Error('读取剪贴板图片失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+// Ctrl+V：剪贴板里是图片时保存到配置目录，并在光标处插入 Markdown 图片语法
+async function pasteImageFromClipboard(event) {
+  if (!mdState || mdState.mode !== 'edit' || !window.mindApi) return;
+  const items = Array.from((event.clipboardData && event.clipboardData.items) || []);
+  const imageItem = items.find((item) => item.kind === 'file' && /^image\//i.test(item.type));
+  if (!imageItem) return;
+  const file = imageItem.getAsFile();
+  if (!file) return;
+  event.preventDefault();
+  try {
+    if (!vault.imageDir) {
+      showToast('请先在「图片目录」中设置保存位置');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) throw new Error('图片过大（上限 10 MB）');
+    const data = await fileToBase64(file);
+    if (!data) throw new Error('图片读取失败');
+    const result = await mindApi.saveImage({
+      data,
+      mime: file.type || 'image/png',
+      mdPath: mdState.filePath
+    });
+    if (!result.ok) throw new Error(result.error || '图片保存失败');
+    const markdown = `![图片](${result.relPath})`;
+    const start = mdEditorEl.selectionStart;
+    const end = mdEditorEl.selectionEnd;
+    const before = mdEditorEl.value.slice(0, start);
+    const after = mdEditorEl.value.slice(end);
+    const prefix = before && !before.endsWith('\n') ? '\n' : '';
+    const suffix = after && !after.startsWith('\n') ? '\n' : '';
+    mdEditorEl.value = `${before}${prefix}${markdown}${suffix}${after}`;
+    const caret = before.length + prefix.length + markdown.length + suffix.length;
+    mdEditorEl.setSelectionRange(caret, caret);
+    mdEditorEl.dispatchEvent(new Event('input', { bubbles: true }));
+    showToast(`已粘贴图片：${result.relPath}`);
+  } catch (error) {
+    showToast(`粘贴图片失败：${error.message}`);
+  }
 }
 
 function setMdDirty(dirty) {
@@ -1197,6 +1393,15 @@ function toVaultRelative(value) {
   return null;
 }
 
+// docDir 存的是相对仓库根的路径，打开目录/文件时换算成绝对路径
+function docDirAbsolute(docDir) {
+  const rel = normalizeRelPath(docDir).replace(/\/+$/, '');
+  if (!rel) return '';
+  if (/^[a-z]:/i.test(rel) || rel.startsWith('/')) return rel;
+  if (!vault.path) return '';
+  return `${vault.path.replace(/[\\/]+$/, '')}/${rel}`;
+}
+
 // 硬拦截：返回 { ok, value, reason }。网址豁免；未绑定目录时不限制本地路径。
 function validateLinkForDocDir(rawValue) {
   const value = String(rawValue || '').trim();
@@ -1284,9 +1489,21 @@ async function showTreeContextMenu(event, item) {
   if (isDir) {
     show('hideDir');
   } else if (/\.(md|markdown)$/i.test(item.name)) {
-    show('bindDocDir');
     const bound = await readDocDirOfFile(item.path);
-    if (treeMenuTarget && samePath(treeMenuTarget.path, item.path) && bound) show('clearDocDir');
+    const stillCurrent = treeMenuTarget && samePath(treeMenuTarget.path, item.path);
+    if (stillCurrent && bound) {
+      const info = menu.querySelector('[data-tree-command="docDirInfo"]');
+      if (info) {
+        info.textContent = `文档目录：${bound}`;
+        info.title = bound;
+      }
+      show('docDirInfo');
+      show('clearDocDir');
+      show('openDocDir');
+    } else if (stillCurrent) {
+      show('bindDocDir');
+    }
+    show('openFileDir');
   }
   menu.classList.remove('hidden');
   const x = Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 8);
@@ -1654,11 +1871,15 @@ function handleVaultChanged(info) {
 
 async function openVaultFile(filePath, options = {}) {
   if (!window.mindApi) return;
-  // 切换文件前先落盘旧文件的待保存内容，避免自动保存写到新文件上。
-  // 外部重载时跳过：此时磁盘是权威版本，落盘旧内容会覆盖掉外部改动。
-  if (!options.skipPendingSave && vault.currentFile && fileSaveTimer) {
-    clearTimeout(fileSaveTimer);
-    fileSaveTimer = null;
+  // 切换文件前先提交正在进行的行内编辑 / 属性面板编辑，再落盘旧文件，
+  // 避免自动保存写到新文件上。外部重载时跳过：磁盘是权威版本。
+  if (!options.skipPendingSave && vault.currentFile) {
+    if (editingId && finishEdit) finishEdit(true);
+    if (nodePanelDirty) commitNodeProps();
+    if (fileSaveTimer) {
+      clearTimeout(fileSaveTimer);
+      fileSaveTimer = null;
+    }
     try {
       await saveCurrentFile();
     } catch (error) {
@@ -1695,6 +1916,8 @@ async function openVaultFile(filePath, options = {}) {
   showWelcome(false);
   layout();
   render();
+  vault.lastSavedContent = isJsonFile(filePath) ? JSON.stringify(doc, null, 2) : window.MindFormat.serialize(doc);
+  vault.localDirty = false;
   fitToView();
   await mindApi.vaultSetLastFile(filePath);
   renderFileTree();
@@ -1714,6 +1937,7 @@ async function pickVault() {
   vault.fileQuery = '';
   const cfg = await mindApi.vaultGet();
   vault.hiddenDirs = Array.isArray(cfg.config && cfg.config.hiddenDirs) ? cfg.config.hiddenDirs : [];
+  vault.imageDir = String((cfg.config && cfg.config.imageDir) || '');
   vault.expanded.clear();
   fileSearchInput.value = '';
   renderFileTree();
@@ -1724,7 +1948,15 @@ async function pickVault() {
     : `已选择仓库：${pathBase(vault.path)}，可新建导图或导入当前导图`);
 }
 
-async function createVaultFile(parentPath = vault.path) {
+// 新建文件的默认位置：优先当前打开的 md 文档所在目录，其次当前导图文件所在目录，
+// 都没有时回退到仓库根目录。
+function currentFileParentDir() {
+  if (mdState && mdState.filePath) return parentDir(mdState.filePath);
+  if (vault.currentFile) return parentDir(vault.currentFile);
+  return vault.path;
+}
+
+async function createVaultFile(parentPath = currentFileParentDir()) {
   if (!window.mindApi || !vault.path) {
     showToast('请先选择仓库');
     return;
@@ -1746,7 +1978,23 @@ async function createVaultFile(parentPath = vault.path) {
   const written = await mindApi.vaultWrite(created.path, template);
   if (!written.ok) throw new Error(written.error || '写入失败');
   vault.tree = created.tree || vault.tree;
+  // 展开新文件所在的各级目录，保证在折叠的目录里也能看到它
+  expandParentDirs(created.path);
+  renderFileTree();
   await openVaultFile(created.path);
+}
+
+// 展开某文件路径在仓库内的所有祖先目录（expanded 存目录绝对路径）
+function expandParentDirs(filePath) {
+  if (!vault.path || !filePath) return;
+  const root = String(vault.path).replace(/\\/g, '/').replace(/\/+$/, '');
+  const full = String(filePath).replace(/\\/g, '/');
+  let dir = parentDir(full);
+  while (dir && (dir === root || dir.startsWith(`${root}/`))) {
+    vault.expanded.add(dir);
+    if (dir === root) break;
+    dir = parentDir(dir);
+  }
 }
 
 async function createVaultFolder(parentPath = vault.path) {
@@ -1793,8 +2041,11 @@ async function deleteVaultItem(itemPath) {
 async function saveCurrentFile(options = {}) {
   if (!vault.currentFile || !window.mindApi) return false;
   if (vault.autoSavePaused && !options.manual) return false;
-  // 无本地改动时自动保存无需写盘，避免无谓更新 mtime 干扰外部同步检测
-  if (!options.manual && !options.force && !vault.localDirty) return true;
+  const content = isJsonFile(vault.currentFile)
+    ? JSON.stringify(doc, null, 2)
+    : window.MindFormat.serialize(doc);
+  // 与上次落盘内容一致时无需写盘，避免无谓更新 mtime 干扰外部同步检测
+  if (!options.manual && !options.force && content === vault.lastSavedContent) return true;
   if (vault.fileMtime !== null && !options.force) {
     const stat = await mindApi.vaultStat(vault.currentFile);
     if (stat.ok && stat.mtimeMs !== vault.fileMtime) {
@@ -1808,14 +2059,12 @@ async function saveCurrentFile(options = {}) {
       }
     }
   }
-  const content = isJsonFile(vault.currentFile)
-    ? JSON.stringify(doc, null, 2)
-    : window.MindFormat.serialize(doc);
   const result = await mindApi.vaultWrite(vault.currentFile, content);
   if (!result.ok) throw new Error(result.error || '保存失败');
   vault.fileMtime = result.mtimeMs || null;
   vault.autoSavePaused = false;
   vault.localDirty = false;
+  vault.lastSavedContent = content;
   setSyncState('synced');
   return true;
 }
@@ -1858,6 +2107,7 @@ async function initVault() {
   vault.path = result.config.vaultPath;
   vault.tree = result.tree || [];
   vault.hiddenDirs = Array.isArray(result.config.hiddenDirs) ? result.config.hiddenDirs : [];
+  vault.imageDir = String(result.config.imageDir || '');
   renderFileTree();
   showWelcome(false);
   const lastFile = result.config.lastFile;
@@ -2236,6 +2486,13 @@ function handleKeyDown(event) {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
       event.preventDefault();
       saveMarkdownFile().catch((error) => showToast(`保存失败：${error.message}`));
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'e') {
+      event.preventDefault();
+      const next = mdState.mode === 'edit' ? 'preview' : 'edit';
+      setMdMode(next);
+      if (next === 'edit') mdEditorEl.focus();
       return;
     }
   }
@@ -2628,6 +2885,17 @@ async function handleCommand(command) {
       case 'pickNodeLink': await pickNodeLink(); break;
       case 'clearNodeLink': clearNodeLink(); break;
       case 'manageHiddenDirs': vaultMenuEl.classList.add('hidden'); await manageHiddenDirs(); break;
+      case 'setImageDir': {
+        vaultMenuEl.classList.add('hidden');
+        const picked = await mindApi.pickImageDir();
+        if (!picked || picked.canceled) return;
+        if (!picked.ok) throw new Error(picked.error || '选择目录失败');
+        const saved = await mindApi.setImageDir(picked.relPath);
+        if (!saved.ok) throw new Error(saved.error || '保存设置失败');
+        vault.imageDir = saved.imageDir || '';
+        showToast(saved.imageDir ? `图片目录已设为：${saved.imageDir}` : '已清除图片目录设置');
+        break;
+      }
       case 'createNodeDoc': await createNodeDoc(); break;
       case 'layout':
         mutate(() => {
@@ -2641,13 +2909,19 @@ async function handleCommand(command) {
       case 'zoomIn': zoomAtCenter(1.15); break;
       case 'zoomOut': zoomAtCenter(1 / 1.15); break;
       case 'zoomReset': viewport.scale = 1; applyViewport(); break;
-      case 'toggleSidebar':
+      case 'toggleSidebar': {
+        const before = stage.getBoundingClientRect();
         sidebar.classList.toggle('hidden');
         requestAnimationFrame(() => {
-          fitToView();
+          const after = stage.getBoundingClientRect();
+          // 侧栏折叠只改变画布尺寸：保留缩放，平移半个尺寸差让内容继续居中
+          viewport.x += (after.width - before.width) / 2;
+          viewport.y += (after.height - before.height) / 2;
+          applyViewport();
           refreshNodeTooltip();
         });
         break;
+      }
       case 'help': helpPanel.classList.toggle('hidden'); break;
       case 'closeHelp': helpPanel.classList.add('hidden'); break;
       case 'windowMinimize': await mindApi.minimizeWindow(); break;
@@ -2705,7 +2979,8 @@ function init() {
     event.stopPropagation();
     toggleNodeTooltipPin();
   });
-  window.addEventListener('blur', () => hideNodeTooltip(true));
+  // 失焦只收起普通气泡；已钉住的备注要保留，否则点到软件外就会消失
+  window.addEventListener('blur', () => hideNodeTooltip());
   window.addEventListener('resize', refreshNodeTooltip);
   svg.addEventListener('contextmenu', (event) => {
     event.preventDefault();
@@ -2735,6 +3010,20 @@ function init() {
           break;
         }
         case 'clearDocDir': await setDocDirForFile(target.path, ''); break;
+        case 'docDirInfo': break; // 仅展示绑定路径，不执行动作
+        case 'openDocDir': {
+          const bound = await readDocDirOfFile(target.path);
+          const abs = docDirAbsolute(bound);
+          if (!abs) throw new Error('该导图尚未绑定文档目录');
+          const opened = await mindApi.openPath(abs);
+          if (!opened.ok) throw new Error(opened.error || '打开失败');
+          break;
+        }
+        case 'openFileDir': {
+          const opened = await mindApi.openPath(parentDir(target.path));
+          if (!opened.ok) throw new Error(opened.error || '打开失败');
+          break;
+        }
         case 'hideDir': {
           const rel = toVaultRelative(target.path);
           if (!rel) throw new Error('目录不在仓库内');
@@ -2809,6 +3098,8 @@ function init() {
       saveMarkdownFile().catch(() => {});
     }, 1200);
   });
+
+  mdEditorEl.addEventListener('paste', pasteImageFromClipboard);
 
   searchInput.addEventListener('input', (event) => applySearch(event.target.value));
 

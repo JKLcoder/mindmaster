@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file:; font-src 'self' data:; connect-src 'self';" />
   <title>MindMaster - 思维导图</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -91,6 +91,7 @@
             <button type="button" data-command="pickVault">选择仓库…</button>
             <button type="button" data-command="importCurrent">导入当前导图</button>
             <button type="button" data-command="refreshTree">刷新文件树</button>
+            <button type="button" data-command="setImageDir">设置图片目录…</button>
             <button type="button" data-command="manageHiddenDirs">管理隐藏目录…</button>
           </div>
         </div>
@@ -147,8 +148,10 @@
           <li>工具栏可切换「双向 / 单向」展开与「曲线 / 折线」连线</li>
           <li>节点右侧圆点：折叠 / 展开子节点</li>
           <li>节点右键菜单：重命名、链接与备注、增删节点、打开链接</li>
-          <li>链接到 .md 文件：双击进入预览，点「编辑」切换，Esc 返回导图</li>
-          <li>文件树：右键 md 可绑定文档目录；右键目录可隐藏，仓库菜单中可恢复</li>
+          <li>链接到 .md 文件：双击进入预览，点「编辑」切换，Esc 返回导图，Ctrl+E 在编辑/只读间切换，Ctrl+S 保存</li>
+          <li>md 编辑时 Ctrl+V 粘贴剪贴板图片：自动保存到图片目录并插入图片语法；「图片目录」可设置保存位置</li>
+          <li>兼容 Obsidian 图片语法：预览支持 ![[图片.png]]、![[子目录/图片.png|300]]、![[图片|别名]]，按文件名在全仓库查找</li>
+          <li>文件树：右键 md 可查看/绑定/清除文档目录，并直接打开文档目录或所在目录；右键目录可隐藏，仓库菜单中可恢复</li>
           <li>文件树：拖拽可移动文件 / 文件夹，搜索框按名称过滤</li>
         </ul>
       </section>
@@ -179,8 +182,9 @@
           <span class="md-title" id="mdTitle">Markdown</span>
           <span class="md-save-state" id="mdSaveState">已保存</span>
           <div class="toolbar-spacer"></div>
-          <button class="tool-button" data-command="toggleMdMode" title="切换编辑/预览">预览</button>
+          <button class="tool-button" data-command="toggleMdMode" title="切换编辑/预览 (Ctrl+E)">预览</button>
           <button class="tool-button primary" data-command="saveMdFile" title="保存 (Ctrl+S)">保存</button>
+          <button class="tool-button" data-command="setImageDir" title="设置粘贴图片的保存目录">图片目录</button>
           <button class="tool-button" data-command="openMdExternal" title="在系统编辑器中打开">外部编辑</button>
         </div>
         <div class="md-body">
@@ -211,8 +215,11 @@
   <input type="file" id="file-input" accept=".json,application/json" hidden />
 
   <div id="tree-context-menu" class="context-menu tree-context-menu hidden">
+    <button type="button" data-tree-command="docDirInfo" class="context-menu-info hidden" disabled></button>
     <button type="button" data-tree-command="bindDocDir">绑定文档目录…</button>
     <button type="button" data-tree-command="clearDocDir" class="hidden">清除文档目录绑定</button>
+    <button type="button" data-tree-command="openDocDir" class="hidden">打开文档目录</button>
+    <button type="button" data-tree-command="openFileDir" class="hidden">打开当前文档所在目录</button>
     <button type="button" data-tree-command="hideDir" class="hidden">隐藏此目录</button>
     <div class="context-menu-sep"></div>
     <button type="button" data-tree-command="rename">重命名</button>

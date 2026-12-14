@@ -717,6 +717,14 @@ input {
 .md-preview h3 { font-size: 17px; }
 .md-preview h4 { font-size: 15px; }
 .md-preview p { margin: 0.6em 0; }
+.md-preview img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0.8em 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
 .md-preview ul, .md-preview ol { margin: 0.6em 0; padding-left: 24px; }
 .md-preview li { margin: 0.2em 0; }
 .md-preview blockquote {
@@ -796,6 +804,17 @@ input {
 .context-menu button span {
   color: #96a3b2;
   font-size: 11px;
+}
+
+.context-menu button.context-menu-info,
+.context-menu button.context-menu-info:hover {
+  color: #66788b;
+  cursor: default;
+  background: transparent;
+  opacity: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .context-menu-sep {

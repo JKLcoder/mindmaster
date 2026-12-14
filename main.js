@@ -340,6 +340,18 @@ function registerIpc() {
     return await launchExternal(target);
   });
 
+  // 打开仓库内的目录/文件：用 shell.openPath 交给系统默认程序，
+  // 不用 explorer.exe + windowsHide，避免文件夹窗口被隐藏。
+  ipcMain.handle('shell:openPath', async (_event, options = {}) => {
+    const config = readConfig();
+    const target = String(options.path || '').trim();
+    if (!target) return { ok: false, error: '路径为空' };
+    if (!isInsideVault(config.vaultPath, target)) return { ok: false, error: '路径不在当前仓库内' };
+    if (!fs.existsSync(target)) return { ok: false, error: '路径不存在' };
+    const error = await shell.openPath(target);
+    return error ? { ok: false, error } : { ok: true };
+  });
+
   ipcMain.handle('md:read', async (_event, options = {}) => {
     const resolved = resolveLinkTarget(options.target);
     if (!resolved.ok) return resolved;
@@ -504,6 +516,74 @@ function registerIpc() {
     if (!isInsideVault(vaultPath, abs)) return { ok: false, error: '绑定目录不在当前仓库内' };
     return { ok: true, abs, rel };
   }
+
+  // ===== 图片目录：选择 / 保存设置 / 保存粘贴进来的图片 =====
+  ipcMain.handle('image:pickDir', async () => {
+    const config = readConfig();
+    if (!config.vaultPath || !fs.existsSync(config.vaultPath)) return { ok: false, error: '请先选择仓库' };
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '选择粘贴图片的保存目录（需位于仓库内）',
+      defaultPath: config.imageDir ? path.join(config.vaultPath, config.imageDir) : config.vaultPath,
+      properties: ['openDirectory']
+    });
+    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
+    const chosen = result.filePaths[0];
+    if (!isInsideVault(config.vaultPath, chosen)) return { ok: false, error: '所选目录不在当前仓库内' };
+    const rel = path.relative(config.vaultPath, chosen).split(path.sep).join('/');
+    return { ok: true, absPath: chosen, relPath: rel };
+  });
+
+  ipcMain.handle('image:setDir', async (_event, options = {}) => {
+    const config = readConfig();
+    if (!config.vaultPath || !fs.existsSync(config.vaultPath)) return { ok: false, error: '请先选择仓库' };
+    const rel = String(options.imageDir || '').trim();
+    if (!rel) {
+      delete config.imageDir;
+      writeConfig(config);
+      return { ok: true, imageDir: '' };
+    }
+    const resolved = resolveDocDirPath(config.vaultPath, rel);
+    if (!resolved.ok) return resolved;
+    const normalized = path.relative(config.vaultPath, resolved.abs).split(path.sep).join('/');
+    config.imageDir = normalized;
+    writeConfig(config);
+    fs.mkdirSync(resolved.abs, { recursive: true });
+    return { ok: true, imageDir: normalized, absPath: resolved.abs };
+  });
+
+  ipcMain.handle('image:save', async (_event, options = {}) => {
+    const config = readConfig();
+    if (!config.vaultPath || !fs.existsSync(config.vaultPath)) return { ok: false, error: '请先选择仓库' };
+    const relDir = String(config.imageDir || '').trim();
+    if (!relDir) return { ok: false, error: '请先设置图片保存目录' };
+    const resolved = resolveDocDirPath(config.vaultPath, relDir);
+    if (!resolved.ok) return resolved;
+    const mdPath = String(options.mdPath || '');
+    if (!isInsideVault(config.vaultPath, mdPath)) return { ok: false, error: '当前文档不在仓库内' };
+    const mime = String(options.mime || 'image/png').toLowerCase();
+    const extMap = {
+      'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg',
+      'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp'
+    };
+    const ext = extMap[mime] || 'png';
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    const name = `paste-${stamp}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const target = path.join(resolved.abs, name);
+    try {
+      fs.mkdirSync(resolved.abs, { recursive: true });
+      fs.writeFileSync(target, Buffer.from(String(options.data || ''), 'base64'));
+      markOwnWrite(target);
+      const relToMd = path.relative(path.dirname(mdPath), target).split(path.sep).join('/');
+      return {
+        ok: true,
+        absPath: target,
+        relPath: relToMd,
+        vaultRelPath: path.relative(config.vaultPath, target).split(path.sep).join('/')
+      };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  });
 
   function listMdInDir(vaultPath, dirAbs, relBase, out = []) {
     let entries;
