@@ -700,10 +700,7 @@ function render() {
   // 所有改图路径（含行内编辑、拖拽、撤销）统一在这里按实际落盘内容判定脏状态，
   // 避免某条路径漏设 localDirty 导致自动保存被跳过；纯坐标变化不算未保存内容。
   if (vault.currentFile && vault.lastSavedContent !== null) {
-    const current = isJsonFile(vault.currentFile)
-      ? JSON.stringify(doc, null, 2)
-      : window.MindFormat.serialize(doc);
-    vault.localDirty = current !== vault.lastSavedContent;
+    vault.localDirty = currentFileContent() !== vault.lastSavedContent;
   }
   queueFileSave();
 }
@@ -1356,7 +1353,20 @@ async function openNodeLink(options = {}) {
     return;
   }
   const resolved = await mindApi.readMarkdown(target).catch(() => null);
+  if (doc.nodes[selectedId] !== node || node.link !== target) return;
   if (resolved && resolved.ok) {
+    if (window.MindFormat.isMindMap(resolved.content)) {
+      if (samePath(resolved.filePath, vault.currentFile)) {
+        showToast('已在当前导图');
+        return;
+      }
+      try {
+        await openVaultFile(resolved.filePath, { linkedMap: true });
+      } catch (error) {
+        showToast(`打开导图失败：${error.message}`);
+      }
+      return;
+    }
     await openMarkdownFile(target, resolved, options.preview ? 'preview' : 'edit');
     return;
   }
@@ -1871,25 +1881,34 @@ function handleVaultChanged(info) {
 
 async function openVaultFile(filePath, options = {}) {
   if (!window.mindApi) return;
+  const sourceDoc = doc;
+  const sourceFile = vault.currentFile;
+  if (options.linkedMap && !sourceFile && (history.length || editingId || nodePanelDirty)) {
+    const proceed = await askConfirm('当前导图未绑定仓库文件，切换后可能丢失修改。确定继续吗？');
+    if (!proceed) return;
+  }
   // 切换文件前先提交正在进行的行内编辑 / 属性面板编辑，再落盘旧文件，
   // 避免自动保存写到新文件上。外部重载时跳过：磁盘是权威版本。
   if (!options.skipPendingSave && vault.currentFile) {
     if (editingId && finishEdit) finishEdit(true);
     if (nodePanelDirty) commitNodeProps();
+    if (nodePanelDirty) throw new Error('请先修正节点属性');
     if (fileSaveTimer) {
       clearTimeout(fileSaveTimer);
       fileSaveTimer = null;
     }
-    try {
-      await saveCurrentFile();
-    } catch (error) {
-      showToast(`保存当前文件失败：${error.message}`);
-    }
+    if (!await saveCurrentFile()) throw new Error('当前导图尚未保存，请先处理保存冲突');
   }
-  clearTimeout(fileSaveTimer);
-  fileSaveTimer = null;
   const result = await mindApi.vaultRead(filePath);
   if (!result.ok) throw new Error(result.error || '读取失败');
+  if (doc !== sourceDoc || vault.currentFile !== sourceFile) return;
+  if (!options.skipPendingSave && sourceFile && hasLocalChanges()) {
+    throw new Error('当前导图有新的改动，请保存后重试');
+  }
+  // 仓库读取会校验路径，文件也可能在识别与打开之间被外部程序替换。
+  if (options.linkedMap && !window.MindFormat.isMindMap(result.content)) {
+    throw new Error('链接目标已更改，请重新打开');
+  }
   let parsed;
   if (isJsonFile(filePath)) {
     parsed = JSON.parse(result.content);
@@ -1898,10 +1917,17 @@ async function openVaultFile(filePath, options = {}) {
     parsed = window.MindFormat.parse(result.content, pathBase(filePath));
     if (!parsed) throw new Error('不是有效的 Markdown 导图');
   }
+  clearTimeout(fileSaveTimer);
+  fileSaveTimer = null;
+  lastPointerNodeId = null;
+  lastPointerNodeTime = 0;
+  pinnedTooltipNodeId = null;
+  hideNodeTooltip(true);
   doc = parsed;
   ensureSettings();
   selectedId = doc.rootId;
   currentPath = filePath;
+  if (options.linkedMap) expandParentDirs(filePath);
   vault.currentFile = filePath;
   vault.fileMtime = result.mtimeMs || null;
   vault.autoSavePaused = false;
@@ -1916,7 +1942,7 @@ async function openVaultFile(filePath, options = {}) {
   showWelcome(false);
   layout();
   render();
-  vault.lastSavedContent = isJsonFile(filePath) ? JSON.stringify(doc, null, 2) : window.MindFormat.serialize(doc);
+  vault.lastSavedContent = currentFileContent();
   vault.localDirty = false;
   fitToView();
   await mindApi.vaultSetLastFile(filePath);
@@ -2038,16 +2064,23 @@ async function deleteVaultItem(itemPath) {
   showToast('已移到回收站');
 }
 
+function currentFileContent() {
+  return isJsonFile(vault.currentFile) ? JSON.stringify(doc, null, 2) : window.MindFormat.serialize(doc);
+}
+
 async function saveCurrentFile(options = {}) {
   if (!vault.currentFile || !window.mindApi) return false;
   if (vault.autoSavePaused && !options.manual) return false;
-  const content = isJsonFile(vault.currentFile)
-    ? JSON.stringify(doc, null, 2)
-    : window.MindFormat.serialize(doc);
+  const filePath = vault.currentFile;
+  const content = currentFileContent();
   // 与上次落盘内容一致时无需写盘，避免无谓更新 mtime 干扰外部同步检测
-  if (!options.manual && !options.force && content === vault.lastSavedContent) return true;
+  if (!options.manual && !options.force && content === vault.lastSavedContent) {
+    vault.localDirty = false;
+    return true;
+  }
   if (vault.fileMtime !== null && !options.force) {
-    const stat = await mindApi.vaultStat(vault.currentFile);
+    const stat = await mindApi.vaultStat(filePath);
+    if (vault.currentFile !== filePath) return false;
     if (stat.ok && stat.mtimeMs !== vault.fileMtime) {
       const overwrite = await askConfirm(
         `「${pathBase(vault.currentFile)}」已在外部被修改。\n\n确定要用当前编辑内容覆盖磁盘文件吗？\n取消则保留磁盘版本，并暂停自动保存。`
@@ -2059,11 +2092,13 @@ async function saveCurrentFile(options = {}) {
       }
     }
   }
-  const result = await mindApi.vaultWrite(vault.currentFile, content);
+  if (vault.currentFile !== filePath) return false;
+  const result = await mindApi.vaultWrite(filePath, content);
   if (!result.ok) throw new Error(result.error || '保存失败');
+  if (vault.currentFile !== filePath) return false;
   vault.fileMtime = result.mtimeMs || null;
   vault.autoSavePaused = false;
-  vault.localDirty = false;
+  vault.localDirty = content !== currentFileContent();
   vault.lastSavedContent = content;
   setSyncState('synced');
   return true;
