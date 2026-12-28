@@ -214,6 +214,12 @@
     return text;
   }
 
+  // 普通 Markdown 列表也能被 parse 导入，节点跳转只认文件头的顶层版本标记。
+  function isMindMap(text) {
+    const { frontmatter } = splitFrontmatter(text);
+    return /^mindmaster[ \t]*:[ \t]+(?:1|"1"|'1')(?:[ \t]+#.*)?[ \t]*$/m.test(frontmatter);
+  }
+
   function parse(text, fallbackTitle) {
     const pieces = splitFrontmatter(text);
     const frontmatter = parseFrontmatter(pieces.frontmatter);
@@ -293,5 +299,5 @@
     return `${lines.join('\n')}\n`;
   }
 
-  global.MindFormat = { parse, serialize };
+  global.MindFormat = { parse, serialize, isMindMap };
 })(window);
